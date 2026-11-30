@@ -15,12 +15,13 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { formatLabModelMultiplier } from '@/lib/lab-model-pricing'
 import { cn } from '@/lib/utils'
 import { ProviderKindIcon } from '../settings/provider-icons'
 import { providerKindKey } from '../settings/provider-form-value'
 import { selectFrameworkApiEndpoints, useSettingsStore } from '@/stores/settings-store'
-import { isProviderUsableByFramework } from '../../../../shared/settings-runtime'
 import type { SessionAgentConfiguration } from '../../../../shared/settings'
+import { LAB_PROVIDER_ID } from '../../../../shared/lab'
 import {
   buildConfiguredModelCatalog,
   type ConfiguredModelCatalogEntry
@@ -30,13 +31,19 @@ import {
   resolveProviderReasoningEffortProfile
 } from '../../../../shared/provider-reasoning-effort'
 import { resolveReasoningEffortControl } from '../../../../shared/reasoning-effort'
-import { incompatibilityReason, modelUnavailableReason } from './composer-model-picker-utils'
+import {
+  unavailableGroupReason,
+  modelUnavailableReason,
+  requiredSubscriptionFramework
+} from './composer-model-picker-utils'
 
 const triggerClassName =
   'flex h-8 min-w-0 max-w-[220px] shrink items-center gap-1 rounded-md px-2.5 text-sm text-text-300 hover:bg-bg-200 hover:text-text-100 disabled:cursor-not-allowed disabled:opacity-50 transition-colors'
 
 // Label for an option: the model name, or the provider name when the option carries no concrete model.
 const optionLabel = (option: Pick<ConfiguredModelCatalogEntry, 'label'>): string => option.label
+
+const menuHintClassName = 'shrink-0 text-[11px] tabular-nums text-text-300'
 
 // One radio row shape shared by both submenus: menuitemradio semantics, bold + trailing Check when
 // picked, optional leading icon and trailing hint. The three call sites (default effort, effort
@@ -62,7 +69,7 @@ const MenuRadioItem = ({
   >
     {leading}
     <span className="min-w-0 flex-1 truncate">{children}</span>
-    {hint ? <span className="text-[11px] text-text-300">{hint}</span> : null}
+    {hint ? <span className={menuHintClassName}>{hint}</span> : null}
     {checked ? (
       <Check className="size-4 shrink-0 text-primary" strokeWidth={2} aria-hidden="true" />
     ) : null}
@@ -89,6 +96,7 @@ const ComposerModelPicker = ({
   const { t } = useTranslation()
   const { t: tCommon } = useTranslation()
   const providers = useSettingsStore((state) => state.providers)
+  const labModels = useSettingsStore((state) => state.lab?.models)
   const activeProviderId = useSettingsStore((state) => state.activeProviderId)
   const claudeSubscriptionProviderId = useSettingsStore(
     (state) => state.claudeSubscriptionProviderId
@@ -176,10 +184,15 @@ const ComposerModelPicker = ({
           providerName: selectedProvider.name,
           providerType: selectedProvider.type,
           ...(selectedProvider.vendorId ? { vendorId: selectedProvider.vendorId } : {}),
+          ...(selectedProvider.localPresetId
+            ? { localPresetId: selectedProvider.localPresetId }
+            : {}),
           model: '',
           label: selectedProvider.name
         }
       : undefined)
+
+  const labPricingByModel = new Map(labModels?.map((model) => [model.id, model.pricing]))
 
   // Group options by provider so official vendors show their catalog under one heading.
   const groups = providers
@@ -211,7 +224,11 @@ const ComposerModelPicker = ({
             <>
               {displayCurrent ? (
                 <ProviderKindIcon
-                  kindKey={providerKindKey(displayCurrent.providerType, displayCurrent.vendorId)}
+                  kindKey={providerKindKey(
+                    displayCurrent.providerType,
+                    displayCurrent.vendorId,
+                    displayCurrent.localPresetId
+                  )}
                   className="size-4"
                 />
               ) : null}
@@ -325,7 +342,8 @@ const ComposerModelPicker = ({
                     <ProviderKindIcon
                       kindKey={providerKindKey(
                         displayCurrent.providerType,
-                        displayCurrent.vendorId
+                        displayCurrent.vendorId,
+                        displayCurrent.localPresetId
                       )}
                       className="size-3 shrink-0"
                     />
@@ -357,45 +375,41 @@ const ComposerModelPicker = ({
           <DropdownMenuSubContent className="max-h-[320px] min-w-[15rem] overflow-y-auto p-1">
             {groups.map((group) => {
               const compatible = group.options.some((option) => option.selectable)
-              const endpointCompatible = isProviderUsableByFramework(
-                {
-                  apiEndpoints: group.provider.apiEndpoints,
-                  type: group.provider.type
-                },
-                { id: agentFrameworkId, supportedApiTypes: frameworkEndpoints }
-              )
+              const required = requiredSubscriptionFramework(group.provider, agentFrameworkId, t)
+              const framework = { id: agentFrameworkId, displayName: frameworkName }
               const reason = compatible
                 ? undefined
-                : endpointCompatible && agentFrameworkId === 'codex'
-                  ? t(
-                      'No model from {{provider}} is supported over the Codex Chat Completions bridge.',
-                      { provider: group.provider.name }
-                    )
-                  : incompatibilityReason(
-                      {
-                        apiEndpoints: group.provider.apiEndpoints,
-                        type: group.provider.type,
-                        name: group.provider.name
-                      },
-                      frameworkName,
-                      frameworkEndpoints,
-                      tCommon
-                    )
+                : unavailableGroupReason(
+                    group.options,
+                    group.provider,
+                    framework,
+                    frameworkEndpoints,
+                    t
+                  )
 
               return (
                 <DropdownMenuGroup key={group.provider.id}>
                   <DropdownMenuLabel>{group.provider.name}</DropdownMenuLabel>
-                  {compatible ? (
+                  {compatible || group.provider.id === LAB_PROVIDER_ID ? (
                     group.options.map((option) => {
                       const isActive =
                         option.providerId === selectedProviderId && option.model === activeKeyModel
                       const optionCompatible = option.selectable
+                      const pricing =
+                        option.providerId === LAB_PROVIDER_ID
+                          ? labPricingByModel.get(option.model)
+                          : undefined
+                      const pricingHint = pricing
+                        ? pricing.free
+                          ? t('Free')
+                          : formatLabModelMultiplier(pricing.multiplier)
+                        : undefined
 
                       if (!optionCompatible) {
                         const optionReason = modelUnavailableReason(
                           option,
                           group.provider,
-                          frameworkName,
+                          framework,
                           frameworkEndpoints,
                           tCommon
                         )
@@ -416,6 +430,9 @@ const ComposerModelPicker = ({
                                   <span className="min-w-0 flex-1 truncate">
                                     {optionLabel(option)}
                                   </span>
+                                  {pricingHint ? (
+                                    <span className={menuHintClassName}>{pricingHint}</span>
+                                  ) : null}
                                   <span className="text-xs">{t('unsupported')}</span>
                                 </DropdownMenuItem>
                               </TooltipTrigger>
@@ -431,6 +448,7 @@ const ComposerModelPicker = ({
                         <MenuRadioItem
                           key={`${option.providerId}:${option.model}`}
                           checked={isActive}
+                          hint={pricingHint}
                           onSelect={() =>
                             onChange({
                               providerId: option.providerId,
@@ -440,7 +458,11 @@ const ComposerModelPicker = ({
                           }
                           leading={
                             <ProviderKindIcon
-                              kindKey={providerKindKey(option.providerType, option.vendorId)}
+                              kindKey={providerKindKey(
+                                option.providerType,
+                                option.vendorId,
+                                option.localPresetId
+                              )}
                               className="size-4 shrink-0"
                             />
                           }
@@ -469,7 +491,9 @@ const ComposerModelPicker = ({
                         aria-hidden="true"
                       />
                       <span className="min-w-0 flex-1 truncate">
-                        {t('Unavailable for {{framework}}', { framework: frameworkName })}
+                        {required
+                          ? t('Requires {{framework}}', { framework: required })
+                          : t('Unavailable for {{framework}}', { framework: frameworkName })}
                       </span>
                     </DropdownMenuItem>
                   )}

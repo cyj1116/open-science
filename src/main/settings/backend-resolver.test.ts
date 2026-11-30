@@ -1,5 +1,6 @@
 import { codeBuddyAccounts } from '../../shared/codebuddy-subscription'
 import { ProviderRuntimeProjectionOwner } from './provider-runtime-projection'
+import { CODEX_BRIDGE_MODEL } from '../agent-framework/codex'
 import { releaseResolvedAgentBackendLeases } from '../agent-framework'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -16,6 +17,7 @@ import type { AgentConfigFile, AgentFrameworkId } from '../agent-framework'
 import { opencodeTransportProviderId } from '../agent-framework/opencode'
 import { SKILL_IMPORT_SYSTEM_PROMPT_APPEND } from '../skills/mcp-server'
 import { OPEN_SCIENCE_SKILL_RUNTIME_SESSION_OPTION } from '../skills/runtime-mcp-server'
+import { buildLabProviderRecord } from './lab-provider'
 import type { ResolvedProvider } from './provider-env'
 import type { ProviderRuntimeTarget, RuntimeProviderModelSelection } from './provider-accounts'
 import type { StoredProvider, StoredSettings } from './types'
@@ -480,6 +482,35 @@ describe('AgentBackendResolver construction and selection', () => {
 })
 
 describe('AgentBackendResolver configured and explicit targets', () => {
+  it.each(['gemini', 'messages'] as const)(
+    'reports no compatible Lab model before starting Codex when Lab only advertises %s',
+    async (protocol) => {
+      const provider = buildLabProviderRecord('https://lab.example.com', {
+        user: { id: 'member' },
+        device: { id: 'desktop' },
+        models: [{ id: 'model-a', protocols: [protocol] }]
+      })
+      const projection = new ProviderRuntimeProjectionOwner()
+      const harness = makeHarness({
+        settings: makeSettings({
+          providers: [provider],
+          activeProviderId: provider.id,
+          activeModel: undefined,
+          agentFrameworkId: 'codex'
+        })
+      })
+      harness.resolveRuntimeTarget.mockImplementation((record, selection, framework) =>
+        projection.resolveRuntimeTarget(record, selection, framework)
+      )
+
+      await expect(harness.resolver.resolveActiveBackend()).rejects.toThrow(
+        'Lab has no models compatible with the current agent.'
+      )
+      await expect(harness.resolver.resolveActiveModelChangeTarget()).resolves.toBeUndefined()
+      expectRuntimeNotStarted(harness.runtime)
+    }
+  )
+
   it('fails closed instead of rerouting an admitted backend after endpoint compatibility changes', async () => {
     let apiEndpoints: ProviderRuntimeTarget['apiEndpoints'] = ['chat-completions']
     const harness = makeHarness({
@@ -1260,7 +1291,7 @@ describe('AgentBackendResolver configured and explicit targets', () => {
       backendId: 'codex:provider-a',
       route: 'codex-bridge',
       model: 'model-a',
-      sessionModel: 'gpt-5.4',
+      sessionModel: CODEX_BRIDGE_MODEL,
       sessionModelRequired: false,
       supportsImageInput: true,
       reasoningEffort: 'max',

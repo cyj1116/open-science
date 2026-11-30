@@ -1,3 +1,4 @@
+import { resolveProviderHttpAccess } from './provider-http-access'
 import {
   prepareNativeResponsesRequest,
   NativeResponsesRequestError,
@@ -7,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import {
   observeProviderFailure,
+  safeNetworkErrorCode,
   type ProviderFailureObserver
 } from './provider-failure-observation'
 
@@ -66,6 +68,8 @@ type JsonObject = Record<string, any>
 
 type NativeResponsesCompatibilityTarget = {
   onProviderFailure?: ProviderFailureObserver
+  allowInsecureHttp?: boolean
+  isInsecureHttpAllowed?: (url: string) => Promise<boolean>
   baseUrl: string
   key?: string
   resolveKey?: (forceRefresh?: boolean) => Promise<string>
@@ -103,16 +107,6 @@ const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 5 * 60_000
 const MAX_REPLAY_ERROR_BODY_BYTES = 256 * 1024
 const responseLimit = (value: number | undefined, fallback: number): number =>
   Math.max(1, Math.floor(value ?? fallback))
-const SAFE_NETWORK_ERROR_CODES = new Set([
-  'EAI_AGAIN',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'EHOSTUNREACH',
-  'ENETUNREACH',
-  'ESOCKETTIMEDOUT',
-  'ETIMEDOUT'
-])
-
 type ProviderErrorSnapshot = Readonly<{
   body: Buffer
   headers: Record<string, string>
@@ -127,26 +121,6 @@ class NativeResponsesTimeoutError extends Error {
     super(message)
     this.name = 'TimeoutError'
   }
-}
-
-const safeRead = (value: object, key: string): unknown => {
-  try {
-    return (value as Record<string, unknown>)[key]
-  } catch {
-    return undefined
-  }
-}
-
-const safeNetworkErrorCode = (error: unknown): string | undefined => {
-  if (typeof error !== 'object' || error === null) return undefined
-  const directCode = safeRead(error, 'code')
-  if (typeof directCode === 'string' && SAFE_NETWORK_ERROR_CODES.has(directCode)) return directCode
-  const cause = safeRead(error, 'cause')
-  if (typeof cause !== 'object' || cause === null) return undefined
-  const causeCode = safeRead(cause, 'code')
-  return typeof causeCode === 'string' && SAFE_NETWORK_ERROR_CODES.has(causeCode)
-    ? causeCode
-    : undefined
 }
 
 const upstreamResponseType = (contentType: string): 'event-stream' | 'json' | 'binary' => {
@@ -732,7 +706,9 @@ export class NativeResponsesCompatibilityProxy {
     try {
       const resolvedKey = this.target.resolveKey ? await this.target.resolveKey() : this.target.key
       const url = responsesUrl(this.target.baseUrl)
+      const allowInsecureHttp = await resolveProviderHttpAccess(this.target, url)
       const response = await fetchProviderRequest(this.fetchImpl, url, {
+        allowInsecureHttp,
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -1023,6 +999,8 @@ export class NativeResponsesCompatibilityProxy {
         toolLessScoped
       })
       phase = 'upstream-fetch'
+      const upstreamUrl = responsesUrl(target.baseUrl)
+      const allowInsecureHttp = await resolveProviderHttpAccess(target, upstreamUrl)
       const replay = this.deterministicErrors.get(replayKey)
       if (replay) {
         phase = 'forward-response'
@@ -1042,7 +1020,8 @@ export class NativeResponsesCompatibilityProxy {
       )
       const providerRequestStartedAt = Date.now()
       const fetchUpstream = withProviderConnectionMarker(this.fetchImpl, response)
-      let upstream = await fetchProviderRequest(fetchUpstream, responsesUrl(target.baseUrl), {
+      let upstream = await fetchProviderRequest(fetchUpstream, upstreamUrl, {
+        allowInsecureHttp,
         method: 'POST',
         headers: headersToForward,
         body: upstreamRequestBody,
@@ -1050,7 +1029,9 @@ export class NativeResponsesCompatibilityProxy {
       })
       if (upstream.status === 401 && target.resolveKey) {
         const refreshedKey = await target.resolveKey(true)
-        upstream = await fetchProviderRequest(fetchUpstream, responsesUrl(target.baseUrl), {
+        const retryAllowInsecureHttp = await resolveProviderHttpAccess(target, upstreamUrl)
+        upstream = await fetchProviderRequest(fetchUpstream, upstreamUrl, {
+          allowInsecureHttp: retryAllowInsecureHttp,
           method: 'POST',
           headers: upstreamHeaders(request, refreshedKey),
           body: upstreamRequestBody,

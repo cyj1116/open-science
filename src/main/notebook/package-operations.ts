@@ -1,3 +1,4 @@
+import { isChildUnconfirmedError } from '@aipoch/environment'
 import type {
   EnvironmentCaptureTarget,
   EnvironmentStateTracker,
@@ -58,6 +59,7 @@ type NotebookPackageOperationsOptions = {
   mirrorProbe?: ProbeDeps
   resolvePackageMirror?: () => PackageMirror | undefined | Promise<PackageMirror | undefined>
   ensureRecovered: (laneKey?: string) => Promise<void>
+  hasUnsettledKernelCleanup: (environment: string) => boolean
   loadSession: (request: NotebookSessionRequest) => Promise<PackageSession>
   findSession: (sessionId: string) => PackageSession | undefined
   sessions: () => Iterable<PackageSession>
@@ -105,6 +107,7 @@ type NotebookPackageOperationsOptions = {
     resolvedInterpreter: NotebookSessionResolvedInterpreter | undefined,
     runtimeRoot: string
   ) => EnvironmentCaptureTarget
+  invalidateDiscovery?: (language: NotebookLanguage) => void
 }
 
 const defaultEnvironment = (language: NotebookLanguage): string =>
@@ -157,6 +160,13 @@ class NotebookPackageOperations {
           target.environmentName,
           target.binding
         ).required,
+      recheckProcessOwnership: (target) =>
+        options.hasUnsettledKernelCleanup(target.environmentName)
+          ? packageOperationFailure(
+              new Error('Notebook processes using this environment could not be stopped.'),
+              target.receipt
+            )
+          : undefined,
       runtimeRepair: options.runtimeRepair,
       blockUnconfirmedChild: ({ repairRuntimeId, journalTarget }) => {
         options.recovery.markRuntimeLiveUnconfirmed(repairRuntimeId)
@@ -250,7 +260,11 @@ class NotebookPackageOperations {
     }
   }
 
-  async manage(request: InstallRequest, signal?: AbortSignal): Promise<InstallResult> {
+  async manage(
+    request: InstallRequest,
+    signal?: AbortSignal,
+    onUnconfirmedChild?: (error: unknown) => void
+  ): Promise<InstallResult> {
     signal?.throwIfAborted()
     const resolution = await this.admission.resolveTarget(request)
     try {
@@ -269,6 +283,7 @@ class NotebookPackageOperations {
         },
         signal
       )
+      this.options.invalidateDiscovery?.(request.language)
       if (result.needsRestart && request.language === 'r') {
         if (admission.target.binding?.source === 'external') {
           const runtimeId = admission.target.binding.runtimeId
@@ -295,6 +310,7 @@ class NotebookPackageOperations {
           : admission.target.environmentName
       return { ...result, environmentName, target: admission.target.receipt }
     } catch (error) {
+      if (isChildUnconfirmedError(error)) onUnconfirmedChild?.(error)
       return packageOperationFailure(error, resolution.receipt)
     }
   }
